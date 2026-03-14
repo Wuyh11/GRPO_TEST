@@ -1,0 +1,44 @@
+# ===== OS / Editor =====
+.DS_Store
+.vscode/
+.idea/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# ===== Virtual Environment =====
+.venv/
+venv/
+env/
+
+# ===== Build / Packaging =====
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# ===== Logs =====
+*.log
+logs/
+
+# ===== Training Outputs =====
+checkpoints/
+wandb/
+
+# ===== Local model cache / downloads =====
+models/
+
+# ===== Misc =====
+*.tmp
+*.swp
