@@ -267,11 +267,16 @@ def get_response_log_probs(
     model,
     input_ids: torch.Tensor,
     labels: torch.Tensor, # 这里实际上主要用到 input_ids 进行 forward
+    attention_mask: torch.Tensor | None = None,
     return_token_entropy: bool = False
 ) -> dict[str, torch.Tensor]:
     """获取 Log Probabilities 和 Entropy [cite: 290]"""
+    
     # model forward
-    outputs = model(input_ids)
+    if attention_mask is not None:
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask)
+    else:
+        outputs = model(input_ids=input_ids)
     logits = outputs.logits # (B, L, V)
 
     # Shift logits and input_ids to align prediction
@@ -308,6 +313,8 @@ def init_vllm(
     seed: int,
     gpu_memory_utilization: float = 0.85,
     max_model_len: int = 2048,
+    enforce_eager: bool = False,
+    max_num_seqs: int = 128,
 ):
     """初始化 vLLM，包含 PDF 中的 Monkeypatch [cite: 367]"""
     vllm_set_random_seed(seed)
@@ -329,6 +336,8 @@ def init_vllm(
             trust_remote_code=True,
             tensor_parallel_size=1,
             max_model_len=max_model_len,
+            enforce_eager=enforce_eager,
+            max_num_seqs=max_num_seqs,
         )
     return llm
 

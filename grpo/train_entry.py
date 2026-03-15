@@ -45,8 +45,8 @@ class SingleRunConfig:
     # 2) 常用可覆盖参数（其余使用 GRPOConfig 默认值）
     # -----------------------------
     exp_name_prefix: str = "grpo_math_exp"
-    n_grpo_steps: int = 200
-    learning_rate: float = 1e-5
+    n_grpo_steps: int = 400
+    learning_rate: float = 5e-6
 
     model_name_or_path: str = "models/Qwen2.5-Math-1.5B"
     train_data_path: str = "data/gsm8k/train.jsonl"
@@ -54,22 +54,32 @@ class SingleRunConfig:
     # 设备与显存设置
     policy_device: str = "cuda:0"
     vllm_device: str = "cuda:1"
-    gpu_memory_utilization: float = 0.75
+    gpu_memory_utilization: float = 0.65
+    vllm_enforce_eager: bool = True
+    vllm_max_num_seqs: int = 64
 
     # 采样/训练 batch 相关
-    rollout_batch_size: int = 64
+    rollout_batch_size: int = 128
     group_size: int = 8
-    train_batch_size: int = 64
+    train_batch_size: int = 128
     gradient_accumulation_steps: int = 64
 
     # Off-policy 时每个 rollout 做多少轮更新（On-policy 会强制为 1）
-    off_policy_epochs_per_rollout_batch: int = 2
+    off_policy_epochs_per_rollout_batch: int = 3
 
     # 其他可选设置
     prompt_type: Literal["r1_zero", "question_only"] = "r1_zero"
-    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"] = "reinforce_with_baseline"
+    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"] = "grpo_clip"
+    sampling_temperature: float = 0.9
+    sampling_max_tokens: int = 1024
+    sampling_min_tokens: int = 4
+    cliprange: float = 0.2
+    advantage_eps: float = 1e-6
+    max_grad_norm: float = 0.5
+    weight_decay: float = 0.0
+    max_model_len: int = 2048
     seed: int = 42
-    save_every_steps: int = 50
+    save_every_steps: int = 200
 
     # 本地日志设置
     use_wandb: bool = False
@@ -89,22 +99,32 @@ def build_2x4090_like_train_grpo_config() -> SingleRunConfig:
     return SingleRunConfig(
         variant="off_policy_std",
         exp_name_prefix="grpo_math_exp",
-        n_grpo_steps=200,
-        learning_rate=1e-5,
+        n_grpo_steps=400,
+        learning_rate=5e-6,
         model_name_or_path="models/Qwen2.5-Math-1.5B",
         train_data_path="data/gsm8k/train.jsonl",
         policy_device="cuda:0",
         vllm_device="cuda:1",
-        gpu_memory_utilization=0.75,
-        rollout_batch_size=64,
+        gpu_memory_utilization=0.65,
+        vllm_enforce_eager=True,
+        vllm_max_num_seqs=64,
+        rollout_batch_size=128,
         group_size=8,
-        train_batch_size=64,
+        train_batch_size=128,
         gradient_accumulation_steps=64,
-        off_policy_epochs_per_rollout_batch=2,
+        off_policy_epochs_per_rollout_batch=3,
         prompt_type="r1_zero",
-        loss_type="reinforce_with_baseline",
+        loss_type="grpo_clip",
+        sampling_temperature=0.9,
+        sampling_max_tokens=1024,
+        sampling_min_tokens=4,
+        cliprange=0.2,
+        advantage_eps=1e-6,
+        max_grad_norm=0.5,
+        weight_decay=0.0,
+        max_model_len=2048,
         seed=42,
-        save_every_steps=50,
+        save_every_steps=200,
         use_wandb=False,
         local_log_dir="runs",
         save_local_metrics=True,
@@ -157,9 +177,19 @@ def build_single_run_grpo_config(cfg: SingleRunConfig) -> GRPOConfig:
         use_std_normalization=use_std_norm,
         prompt_type=cfg.prompt_type,
         loss_type=cfg.loss_type,
+        sampling_temperature=cfg.sampling_temperature,
+        sampling_max_tokens=cfg.sampling_max_tokens,
+        sampling_min_tokens=cfg.sampling_min_tokens,
+        cliprange=cfg.cliprange,
+        advantage_eps=cfg.advantage_eps,
         policy_device=cfg.policy_device,
         vllm_device=cfg.vllm_device,
         gpu_memory_utilization=cfg.gpu_memory_utilization,
+        vllm_enforce_eager=cfg.vllm_enforce_eager,
+        vllm_max_num_seqs=cfg.vllm_max_num_seqs,
+        max_model_len=cfg.max_model_len,
+        max_grad_norm=cfg.max_grad_norm,
+        weight_decay=cfg.weight_decay,
         save_every_steps=cfg.save_every_steps,
         use_wandb=cfg.use_wandb,
         local_log_dir=cfg.local_log_dir,

@@ -42,25 +42,26 @@ class GRPOConfig:
     train_data_path: str = "data/gsm8k/train.jsonl" # 假设你已下载并转换好数据
     
     # --- GRPO 核心参数 (PDF Section 7.2 & 8) ---
-    n_grpo_steps: int = 200
-    learning_rate: float = 1e-5     # [Problem: grpo_learning_rate]
-    rollout_batch_size: int = 64    # 减小采样总数
+    n_grpo_steps: int = 400
+    learning_rate: float = 5e-6     # [Problem: grpo_learning_rate]
+    rollout_batch_size: int = 128    # 减小采样总数
     group_size: int = 8
     
     # 训练批次与 Off-policy 设置 [Problem: grpo_off_policy]
-    train_batch_size: int = 64      # 减小总训练 Batch
+    train_batch_size: int = 128      # 减小总训练 Batch
     gradient_accumulation_steps: int = 64 # 64 / 1 = 64 步累积
-    epochs_per_rollout_batch: int = 2  # 当 use_off_policy=True 时生效
+    old_logprob_batch_size: int = 2  # 预计算 old_log_probs 时的微批大小，防止 OOM
+    epochs_per_rollout_batch: int = 3  # 当 use_off_policy=True 时生效
     use_off_policy: bool = True
     
     # --- 采样参数 ---
-    sampling_temperature: float = 1.0
+    sampling_temperature: float = 0.9
     sampling_max_tokens: int = 1024
     sampling_min_tokens: int = 4
     
     # --- 算法变体与消融 ---
     # [Problem: grpo_baselines]
-    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"] = "reinforce_with_baseline"
+    loss_type: Literal["no_baseline", "reinforce_with_baseline", "grpo_clip"] = "grpo_clip"
     cliprange: float = 0.2
     advantage_eps: float = 1e-6
     
@@ -75,17 +76,19 @@ class GRPOConfig:
     # vllm_device: str = "cuda:1" # 建议双卡运行: Policy 在 GPU0, vLLM 在 GPU1
     policy_device: str = "cuda:0"
     vllm_device: str = "cuda:1"
-    gpu_memory_utilization: float = 0.75
+    gpu_memory_utilization: float = 0.65
+    vllm_enforce_eager: bool = True
+    vllm_max_num_seqs: int = 64
     max_model_len: int = 2048
-    max_grad_norm: float = 1.0
-    save_every_steps: int = 50
+    max_grad_norm: float = 0.5
+    weight_decay: float = 0.0
+    save_every_steps: int = 200
 
     # --- 日志设置（本地优先） ---
     use_wandb: bool = False
     local_log_dir: str = "runs"
     save_local_metrics: bool = True
     plot_local_metrics: bool = True
-
 
 def validate_config(cfg: GRPOConfig, train_size: int) -> None:
     if cfg.rollout_batch_size % cfg.group_size != 0:
@@ -94,6 +97,8 @@ def validate_config(cfg: GRPOConfig, train_size: int) -> None:
         raise ValueError("train_batch_size 必须能被 gradient_accumulation_steps 整除。")
     if cfg.train_batch_size < cfg.gradient_accumulation_steps:
         raise ValueError("train_batch_size 不能小于 gradient_accumulation_steps。")
+    if cfg.old_logprob_batch_size < 1:
+        raise ValueError("old_logprob_batch_size 必须 >= 1。")
     n_prompts = cfg.rollout_batch_size // cfg.group_size
     if train_size < n_prompts:
         raise ValueError("训练集样本数不足，无法在一个 rollout step 中无放回采样足够 prompts。")
@@ -236,7 +241,11 @@ def main(cfg: GRPOConfig):
     policy.gradient_checkpointing_enable()
     policy.train()
 
-    optimizer = torch.optim.AdamW(policy.parameters(), lr=cfg.learning_rate)
+    optimizer = torch.optim.AdamW(
+        policy.parameters(),
+        lr=cfg.learning_rate,
+        weight_decay=cfg.weight_decay,
+    )
 
     # 3. 初始化 vLLM (Reference / Rollout Engine)
     print(f"Initializing vLLM on {cfg.vllm_device}...")
@@ -246,6 +255,8 @@ def main(cfg: GRPOConfig):
         seed=cfg.seed,
         gpu_memory_utilization=cfg.gpu_memory_utilization,
         max_model_len=cfg.max_model_len,
+        enforce_eager=cfg.vllm_enforce_eager,
+        max_num_seqs=cfg.vllm_max_num_seqs,
     )
     
     # 5. 根据配置选择 Prompt 模板和 Reward Function
@@ -353,6 +364,7 @@ def main(cfg: GRPOConfig):
         
         input_ids = tokenized_batch["input_ids"]
         response_masks = tokenized_batch["response_mask"]
+        attention_masks = (input_ids != tokenizer.pad_token_id).long()
         advantages = normalized_rewards.to(torch.float32)
         raw_rewards = raw_rewards.to(torch.float32)
         
@@ -361,13 +373,20 @@ def main(cfg: GRPOConfig):
         old_log_probs = None
         if cfg.loss_type == "grpo_clip":
             with torch.inference_mode():
-                # 计算 rollout 生成时的 log_probs 作为基准
-                res = get_response_log_probs(
-                    policy,
-                    input_ids.to(cfg.policy_device),
-                    input_ids.to(cfg.policy_device),
-                )
-                old_log_probs = res["log_probs"].detach().cpu()
+                # 计算 rollout 生成时的 log_probs 作为基准（分块以防 OOM）
+                old_log_probs_chunks = []
+                total = input_ids.size(0)
+                bs = cfg.old_logprob_batch_size
+                for start in range(0, total, bs):
+                    end = min(start + bs, total)
+                    res = get_response_log_probs(
+                        policy,
+                        input_ids[start:end].to(cfg.policy_device),
+                        input_ids[start:end].to(cfg.policy_device),
+                        attention_mask=attention_masks[start:end].to(cfg.policy_device),
+                    )
+                    old_log_probs_chunks.append(res["log_probs"].detach().cpu())
+                old_log_probs = torch.cat(old_log_probs_chunks, dim=0)
 
         # ==========================================
         # Phase 4: Training Loop (更新)
@@ -379,6 +398,7 @@ def main(cfg: GRPOConfig):
         for i in range(len(input_ids)):
             item = {
                 "input_ids": input_ids[i],
+                "attn_mask": attention_masks[i],
                 "mask": response_masks[i],
                 "adv": advantages[i],
                 "raw_reward": raw_rewards[i],
@@ -394,13 +414,14 @@ def main(cfg: GRPOConfig):
         def collate_fn(batch):
             from torch.nn.utils.rnn import pad_sequence
             input_ids_b = pad_sequence([b['input_ids'] for b in batch], batch_first=True, padding_value=tokenizer.pad_token_id)
+            attn_mask_b = pad_sequence([b['attn_mask'] for b in batch], batch_first=True, padding_value=0)
             masks_b = pad_sequence([b['mask'] for b in batch], batch_first=True, padding_value=0)
             advs_b = torch.stack([b['adv'] for b in batch])
             raw_rewards_b = torch.stack([b['raw_reward'] for b in batch])
             old_lp_b = None
             if 'old_log_probs' in batch[0]:
                 old_lp_b = pad_sequence([b['old_log_probs'] for b in batch], batch_first=True, padding_value=0)
-            return input_ids_b, masks_b, advs_b, raw_rewards_b, old_lp_b
+            return input_ids_b, attn_mask_b, masks_b, advs_b, raw_rewards_b, old_lp_b
 
         train_loader = DataLoader(
             batch_dataset_list, 
@@ -416,13 +437,14 @@ def main(cfg: GRPOConfig):
         for epoch in range(effective_epochs_per_rollout):
             optimizer.zero_grad(set_to_none=True)
             
-            for m_i, (b_ids, b_mask, b_adv, b_raw_rewards, b_old_lp) in enumerate(train_loader):
+            for m_i, (b_ids, b_attn_mask, b_mask, b_adv, b_raw_rewards, b_old_lp) in enumerate(train_loader):
                 effective_accumulation_steps = cfg.gradient_accumulation_steps
                 if remainder_micro_batches and m_i >= num_micro_batches - remainder_micro_batches:
                     effective_accumulation_steps = remainder_micro_batches
 
                 # 移动数据到 Policy 设备
                 b_ids = b_ids.to(cfg.policy_device, non_blocking=True)
+                b_attn_mask = b_attn_mask.to(cfg.policy_device, non_blocking=True)
                 b_mask = b_mask.to(cfg.policy_device, non_blocking=True)
                 b_adv = b_adv.to(cfg.policy_device, non_blocking=True)
                 b_raw_rewards = b_raw_rewards.to(cfg.policy_device, non_blocking=True)
@@ -431,7 +453,7 @@ def main(cfg: GRPOConfig):
                 
                 # Forward 计算当前策略 Log Probs
                 curr_res = get_response_log_probs(
-                    policy, b_ids, b_ids, return_token_entropy=True
+                    policy, b_ids, b_ids, attention_mask=b_attn_mask, return_token_entropy=True
                 )
                 
                 # 计算 Loss (调用 helper)
