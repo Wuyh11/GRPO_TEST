@@ -227,7 +227,6 @@ def main(cfg: GRPOConfig):
     policy = AutoModelForCausalLM.from_pretrained(
         cfg.model_name_or_path,
         torch_dtype=torch.bfloat16,
-        attn_implementation="flash_attention_2"
     ).to(cfg.policy_device)
     policy.config.use_cache = False
     

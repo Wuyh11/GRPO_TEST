@@ -35,6 +35,10 @@ from sympy.parsing.latex import parse_latex
 from sympy.parsing.sympy_parser import parse_expr
 
 
+ANSWER_TAG_PATTERN = re.compile(r"<answer>\s*(.*?)\s*</answer>", re.DOTALL)
+THINK_ANSWER_FORMAT_PATTERN = re.compile(r"</think>\s*<answer>.*?</answer>", re.DOTALL)
+
+
 # Dan Hendrycks' code
 def mathd_normalize_answer(answer: Optional[str]) -> Optional[str]:
     if answer is None:
@@ -983,15 +987,51 @@ def grade_answer_mathd(given_answer: str, ground_truth: str) -> bool:
     return False
 
 
-def extract_answer(passage: str) -> str:
-    if "\\boxed" in passage:
-        return extract_boxed_answer(passage)
+def extract_answer(passage: str) -> Optional[str]:
+    if passage is None:
+        return None
+
+    text = passage.strip()
+    if not text:
+        return None
+
+    answer_match = ANSWER_TAG_PATTERN.search(text)
+    if answer_match is not None:
+        text = answer_match.group(1).strip()
+
+    if "\\boxed" in text:
+        boxed = extract_boxed_answer(text)
+        if boxed is not None:
+            boxed = boxed.strip()
+            if boxed:
+                return boxed
+
+    # GSM8K 常见 `#### 42` 形式
+    if "####" in text:
+        tail = text.split("####")[-1].strip()
+        if tail:
+            return tail
+
+    # 兜底：取最后一行，兼容 "Final answer: ..." 这类输出
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if lines:
+        last_line = lines[-1]
+        last_line = re.sub(r"^(final\s+answer|answer)\s*[:：]\s*", "", last_line, flags=re.IGNORECASE)
+        if last_line:
+            return last_line
+
     return None
 
 
 def grade(model_answer: str, gt_answer: str, fast: bool = True):
-    if "\\boxed" in gt_answer:
-        gt_answer = extract_answer(gt_answer)
+    extracted_model_answer = extract_answer(model_answer)
+    if extracted_model_answer is not None:
+        model_answer = extracted_model_answer
+
+    extracted_gt_answer = extract_answer(gt_answer)
+    if extracted_gt_answer is not None:
+        gt_answer = extracted_gt_answer
+
     correct = grade_answer_mathd(model_answer, gt_answer) or grade_answer_sympy(
         model_answer, gt_answer
     )
@@ -1007,16 +1047,11 @@ def grade(model_answer: str, gt_answer: str, fast: bool = True):
 
 def r1_zero_reward_fn(response, ground_truth, fast=True):
     # We are strict about format to evaluate our models.
-    if "</think> <answer>" in response and "</answer>" in response:
-        model_answer = response.split("<answer>")[-1].replace("</answer>", "")
-        if "\\boxed" in model_answer:
-            model_answer = extract_answer(model_answer)
-            if model_answer is None:
-                return {
-                    "format_reward": 1.0,
-                    "answer_reward": 0.0,
-                    "reward": 0.0
-                }
+    if THINK_ANSWER_FORMAT_PATTERN.search(response) is not None:
+        answer_match = ANSWER_TAG_PATTERN.search(response)
+        model_answer = answer_match.group(1).strip() if answer_match is not None else response
+        model_answer = extract_answer(model_answer) or model_answer
+
         if isinstance(ground_truth, float) or isinstance(ground_truth, int):
             ground_truth = str(ground_truth)
         if isinstance(ground_truth, str):
